@@ -1,21 +1,36 @@
-"""
-Cost guard (tiêu chí 8).
+from datetime import datetime, timezone
 
-Yêu cầu:
-  • Cộng dồn chi phí LLM (tính theo token) vào Redis
-  • Tổng chi phí vượt DAILY_BUDGET_USD (hoặc MONTHLY_BUDGET_USD) → HTTP 402
-"""
+from fastapi import HTTPException
+from utils.mock_llm import MOCK_RESPONSES
 
-# Giá USD / 1K tokens (tham khảo gpt-4o-mini)
-PRICE_INPUT_PER_1K = 0.00015
-PRICE_OUTPUT_PER_1K = 0.0006
+from .config import settings
+from .redis_client import r
 
 
-def check_budget() -> None:
-    """Gọi TRƯỚC khi gọi LLM. Hết budget → raise HTTPException(status_code=402)."""
-    raise NotImplementedError("TODO: check_budget")
+# The mock returns one of these strings. Estimate one token per whitespace word.
+# Store integer nano-USD to avoid rounding tiny charges in Redis.
+INPUT_NANO_USD = 150
+OUTPUT_NANO_USD = 600
+MAX_OUTPUT_TOKENS = max(len(text.split()) for group in MOCK_RESPONSES.values() for text in group)
+
+reserve = r.register_script("""
+local used = tonumber(redis.call('GET', KEYS[1]) or '0')
+if used + tonumber(ARGV[1]) > tonumber(ARGV[2]) then return 0 end
+redis.call('INCRBY', KEYS[1], ARGV[1])
+redis.call('EXPIRE', KEYS[1], 2764800)
+return 1
+""")
 
 
-def record_cost(input_tokens: int, output_tokens: int) -> float:
-    """Gọi SAU khi gọi LLM. Cộng chi phí của request vào tổng, trả về chi phí request."""
-    raise NotImplementedError("TODO: record_cost")
+def reserve_budget(question: str) -> tuple[str, int]:
+    period = datetime.now(timezone.utc).strftime("%Y-%m")
+    key = f"agent:budget:{period}"
+    amount = len(question.split()) * INPUT_NANO_USD + MAX_OUTPUT_TOKENS * OUTPUT_NANO_USD
+    limit = int(settings.monthly_budget_usd * 1_000_000_000)
+    if not reserve(keys=[key], args=[amount, limit]):
+        raise HTTPException(status_code=402, detail="Monthly budget exhausted")
+    return key, amount
+
+
+def settle_budget(key: str, reserved: int, actual: int) -> None:
+    r.incrby(key, actual - reserved)
